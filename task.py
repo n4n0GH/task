@@ -5,8 +5,10 @@ import os
 import re
 import json
 import time
+import curses
+import locale
 import argparse
-import readline
+import unicodedata
 from os import listdir
 from os.path import isfile, join, dirname, basename
 from datetime import date, timedelta
@@ -29,7 +31,12 @@ parser = argparse.ArgumentParser(description="""
                                  and delete it by typing ':d id' where 'id' is
                                  the number displayed with the task.\n
                                  """)
-parser.add_argument("-f", "--file",
+source = parser.add_mutually_exclusive_group()
+source.add_argument("path", nargs="?",
+                    help="""open a todo.txt file right where it is, the file is
+                    created if it doesn't exist yet""",
+                    metavar="FILE.txt")
+source.add_argument("-f", "--file",
                     help="specify an alternative filename to use as default",
                     metavar="(NAME)")
 args = parser.parse_args()
@@ -45,35 +52,69 @@ dirName = "hello-task"                              # Directory name
 homeDir = os.path.expanduser("~")                   # Use user's home as base
 targetDir = homeDir + "/.local/share/" + dirName    # Determine target directory
 targetFile = targetDir + "/" + fileName             # Construct full path
+if args.path:                                       # A path from the terminal
+    fileName = args.path                            # is opened right where it
+    targetFile = os.path.abspath(args.path)         # is, not in targetDir
+    if not fileName.endswith(".txt"):
+        parser.error("can only open .txt files")
+    if not os.path.isdir(dirname(targetFile)):
+        parser.error("no such directory: " + dirname(targetFile))
 tasks = []                                          # Parsed todo.txt task list
 lvl = 4                                             # Foresight (view) level
 message = ""                                        # Feedback messages
+msgColor = 0                                        # Color of feedback message
 openTasks = 0                                       # Used to count open tasks
+screen = None                                       # Curses window to draw on
+page = []                                           # Lines of the current view
+scroll = 0                                          # First visible line of page
+margin = 3                                          # Empty columns on the left
+history = []                                        # Earlier input, for recall
+stamp = None                                        # File state when last read
+fault = ""                                          # Why a file can't be used
+pollRate = 1000                                     # Check file every (ms)
 
-# set up classes for easier color coding
+# set up classes for easier color coding. curses only hands out colors once the
+# screen is up, so the actual values are filled in by colorSetup()
 class color:
-    black = "\033[30m"          # used when also supplying a background
-    red = "\033[31m"            # used for urgent or deletion
-    green = "\033[32m"          # used for additions or confirmations
-    yellow = "\033[33m"         # used for program questions and semi-urgent
-    orange = "\033[214m"        # used to highlight projects
-    purple = "\033[128m"        # used to highlight contexts
-    white = "\033[37m"          # used when also supplying a background
-    reset = "\033[0m"           # resets all color, reverts to default printing
-
-
-class bgcolor:
-    black = "\033[40m"
-    red = "\033[41m"
+    black = 0                   # used when also supplying a background
+    red = 0                     # used for urgent or deletion
+    green = 0                   # used for additions or confirmations
+    yellow = 0                  # used for program questions and semi-urgent
+    orange = 0                  # used to highlight projects
+    purple = 0                  # used to highlight contexts
+    white = 0                   # used when also supplying a background
 
 
 class style:
-    bold = "\033[1m"
-    underline = "\033[4m"
-    reverse = "\033[7m"
+    bold = curses.A_BOLD
+    underline = curses.A_UNDERLINE
+    reverse = curses.A_REVERSE
+
+
+# hand our colors over to curses, the terminal keeps its own background
+def colorSetup():
+    if not curses.has_colors():
+        return
+    curses.use_default_colors()
+    palette = [("black", curses.COLOR_BLACK),
+               ("red", curses.COLOR_RED),
+               ("green", curses.COLOR_GREEN),
+               ("yellow", curses.COLOR_YELLOW),
+               ("orange", 214),
+               ("purple", 128),
+               ("white", curses.COLOR_WHITE)]
+    for pair, (name, code) in enumerate(palette, 1):
+        # terminals with a small palette get the closest basic color instead
+        if code >= curses.COLORS:
+            code = curses.COLOR_YELLOW if name == "orange" else curses.COLOR_MAGENTA
+        curses.init_pair(pair, code, -1)
+        setattr(color, name, curses.color_pair(pair))
+
 
 # returns a list of available task files (todo.txt files only)
 def listFiles():
+    if not os.path.isdir(targetDir):
+        return []
     return [f for f in listdir(targetDir)
             if isfile(join(targetDir, f)) and f.endswith(".txt")]
 
@@ -87,75 +128,277 @@ def today():
     return date.today().isoformat()
 
 
-# true if a token looks like a todo.txt date (YYYY-MM-DD)
+# true if a token is a todo.txt date (YYYY-MM-DD) that really exists
 def isDate(token):
-    return re.match(r'^\d{4}-\d{2}-\d{2}$', token) is not None
+    if re.match(r'^\d{4}-\d{2}-\d{2}$', token) is None:
+        return False
+    try:
+        date.fromisoformat(token)
+        return True
+    except ValueError:
+        return False
 
 
-# clear screen buffer
+# amount of terminal cells a string takes up. east asian wide characters need
+# two of them and combining ones (like our strikethrough) none at all
+def cells(text):
+    count = 0
+    for char in text:
+        if unicodedata.category(char) in ("Mn", "Me", "Cf"):
+            continue
+        count += 2 if unicodedata.east_asian_width(char) in ("W", "F") else 1
+    return count
+
+
+# the part of a string that fits into a given amount of terminal cells
+def clip(text, width):
+    used = 0
+    for index, char in enumerate(text):
+        used += cells(char)
+        if used > width:
+            return text[:index]
+    return text
+
+
+# break text into lines that fit a given width, at spaces wherever possible
+def wrap(text, width):
+    width = max(width, 1)
+    lines = []
+    line = None
+    for word in text.split(" "):
+        if line is not None and cells(line) + 1 + cells(word) <= width:
+            line = line + " " + word
+            continue
+        if line is not None:
+            lines.append(line)
+        # words that are longer than a whole line have to be chopped up
+        while cells(word) > width:
+            piece = clip(word, width) or word[0]
+            lines.append(piece)
+            word = word[len(piece):]
+        line = word
+    lines.append(line)
+    return lines
+
+
+# write to the screen, whatever doesn't fit is dropped instead of spilling over
+def put(y, x, text, attr=0):
+    height, width = screen.getmaxyx()
+    try:
+        screen.addstr(y, x, clip(text, width - x), attr)
+    except curses.error:
+        pass
+
+
+# start a new view by forgetting the lines of the last one
 def clearScreen():
-    os.system("cls" if os.name == "nt" else "clear")
+    global page
+    page = []
 
 
-# fancy lines
-def titleLine(message, seperator):
-    return print(message.center(int(size[1]), seperator))
+# add a line to the current view. lead is the fixed bit in front of the text,
+# like a task id. text that is too long for the terminal gets wrapped and
+# continues below the column it started in, not at the edge of the screen
+def out(text="", lead="", attr=0, done=False, center=False):
+    page.append({"text": text, "lead": lead, "attr": attr,
+                 "done": done, "center": center})
 
 
 # update feedback messages
 def updateMsg(msgBody, msgType):
     global message
-    hint = [color.yellow + " [!] ",
-            color.yellow + " [?] ",
-            color.red + " [×] ",
-            color.green + " [+] ",
-            color.green + " [✓] "]
-    message = hint[msgType] + msgBody + " "
+    global msgColor
+    hint = [(color.yellow, " [!] "),
+            (color.yellow, " [?] "),
+            (color.red, " [×] "),
+            (color.green, " [+] "),
+            (color.green, " [✓] ")]
+    msgColor = hint[msgType][0]
+    message = hint[msgType][1] + msgBody + " "
 
 
 # set different mode
 def mode(m):
-    modes = [color.white + " NORMAL ",
-             color.yellow + " HELP ",
-             color.red + " DELETION ",
-             color.yellow + " FORESIGHT ",
-             color.yellow + " OPEN FILE ",
-             color.yellow + " NEW FILE "]
+    modes = [(color.white, " NORMAL "),
+             (color.yellow, " HELP "),
+             (color.red, " DELETION "),
+             (color.yellow, " FORESIGHT "),
+             (color.yellow, " OPEN FILE "),
+             (color.yellow, " NEW FILE ")]
     return modes[m]
 
 
-# render the modeline
+# render the modeline, it always sits right above the input
 def modeline(v):
-    # TODO make reflow work on terminals that support reflow by resize
-    size = os.popen('stty size', 'r').read().split()
-    escLength = 15
+    height, width = screen.getmaxyx()
     actions = [":h Help | :o Open | :d Done | :p Purge | :r Remove",
                "enter Go Back",
                "enter Go Back | id Remove File",
                "enter Go Back | value Set Foresight",
                "enter Go Back | id Open File",
                "enter Go Back | name Create New File"]
-    left = mode(v) + color.white + " " + actions[v] + " "
-    right = " #" + str(openTasks) + " ~" + str(lvl) + " " + message
-    # calculate padding and account for escape sequence color codes
-    padding = int(size[1]) - len(left) - len(right) + escLength
-    output = left + " " * padding + right
-    if (len(output) - escLength) > int(size[1]):
-        overflow = len(output) - escLength - int(size[1]) + 4
-        return print(style.reverse + output[:-overflow] + "... " + color.reset)
-    else:
-        return print(style.reverse + output + color.reset)
+    modeColor, label = mode(v)
+    left = " " + actions[v] + " "
+    right = " #" + str(openTasks) + " ~" + str(lvl) + " "
+    # if space is tight the actions have to make room for the message
+    room = max(width - len(label) - len(right) - len(message), 0)
+    if len(left) > room:
+        left = left[:room - 4] + "... " if room >= 4 else ""
+    put(height - 2, 0, label, modeColor | style.reverse)
+    put(height - 2, len(label), left.ljust(room) + right,
+        color.white | style.reverse)
+    put(height - 2, len(label) + room + len(right), message,
+        msgColor | style.reverse)
 
 
 # render filename above task list
 def fileline():
+    height, width = screen.getmaxyx()
     if len(listFiles()) > 1:
         indicator = " [+]"
     else:
         indicator = ""
-    size = os.popen('stty size', 'r').read().split()
-    padding = int(size[1]) - len(fileName) - len(indicator)
-    print(color.white + style.reverse + " " + fileName + indicator + " " * (padding - 1) + color.reset + "\n")
+    padding = width - cells(fileName) - len(indicator)
+    put(0, 0, " " + fileName + indicator + " " * (padding - 1),
+        color.white | style.reverse)
+
+
+# render the lines of the current view between fileline and modeline
+def body():
+    global scroll
+    height, width = screen.getmaxyx()
+    room = max(height - 4, 0)
+    rows = []
+    for entry in page:
+        if entry["center"]:
+            for part in wrap(entry["text"], width - margin * 2):
+                rows.append([((width - cells(part)) // 2, part, entry["attr"])])
+            continue
+        # wrapped text keeps the indentation of the line it belongs to
+        indent = margin + cells(entry["lead"])
+        for count, part in enumerate(wrap(entry["text"], width - indent - 1)):
+            if entry["done"] and part:
+                part = strike(part)
+            row = [(indent, part, entry["attr"])]
+            if count == 0:
+                row.append((margin, entry["lead"], 0))
+                if entry["done"]:
+                    row.append((1, "✓", color.green))
+            rows.append(row)
+    # empty lines at the very end aren't worth scrolling for
+    while rows and all(text == "" for x, text, attr in rows[-1]):
+        rows.pop()
+    scroll =max(min(scroll, len(rows) - room), 0)
+    top = 2
+    # a view that has nothing but centered lines sits in the middle of the screen
+    if page and all(entry["center"] for entry in page):
+        top = top + max((room - len(rows)) // 2, 0)
+    for y, row in enumerate(rows[scroll:scroll + room]):
+        for x, text, attr in row:
+            put(top + y, x, text, attr)
+    # let the fileline tell if there's more to see above or below
+    if scroll > 0:
+        put(0, width - 4, "↑", color.white | style.reverse)
+    if scroll + room < len(rows):
+        put(0, width - 2, "↓", color.white | style.reverse)
+
+
+# render the whole screen: fileline on top, the current view in the middle and
+# the modeline at the bottom, which leaves the last line for the input
+def render(v):
+    screen.erase()
+    fileline()
+    body()
+    modeline(v)
+
+
+# render the input line and place the cursor in it
+def inputline(label, text, cursor):
+    height, width = screen.getmaxyx()
+    room = width - len(label) - 1
+    # keep the cursor in sight if the input is longer than the line
+    start = 0
+    while cells(text[start:cursor]) > room and start < cursor:
+        start = start + 1
+    try:
+        screen.move(height - 1, 0)
+        screen.clrtoeol()
+        put(height - 1, 0, label + clip(text[start:], room))
+        screen.move(height - 1, len(label) + cells(text[start:cursor]))
+    except curses.error:
+        pass
+    screen.refresh()
+
+
+# await a line of user input at the bottom of the screen. while waiting the view
+# is kept fresh, it follows terminal resizes and the task list picks up changes
+# other programs made to the file
+def ask(v, label=" > "):
+    global scroll
+    text = ""
+    cursor = 0
+    recall = len(history)
+    if v != 0:
+        scroll = 0
+    render(v)
+    while True:
+        inputline(label, text, cursor)
+        try:
+            key = screen.get_wch()
+        except curses.error:
+            # nobody typed anything for a while, time to check on the file
+            if v == 0 and fileStamp(targetFile) != stamp:
+                updateMsg("File changed on disk", 0)
+                taskList(targetFile)
+                render(v)
+            continue
+        if key in ("\n", "\r", curses.KEY_ENTER):
+            break
+        elif key == curses.KEY_RESIZE:
+            render(v)
+        # page up and down scroll views that are too long for the screen
+        elif key in (curses.KEY_PPAGE, curses.KEY_NPAGE):
+            step = max(screen.getmaxyx()[0] - 5, 1)
+            scroll = scroll + step if key == curses.KEY_NPAGE else scroll - step
+            scroll = max(scroll, 0)
+            render(v)
+        # arrow up and down walk through earlier input
+        elif key in (curses.KEY_UP, curses.KEY_DOWN):
+            recall = recall + 1 if key == curses.KEY_DOWN else recall - 1
+            recall = max(min(recall, len(history)), 0)
+            text = history[recall] if recall < len(history) else ""
+            cursor = len(text)
+        elif key == curses.KEY_LEFT:
+            cursor = max(cursor - 1, 0)
+        elif key == curses.KEY_RIGHT:
+            cursor = min(cursor + 1, len(text))
+        elif key in (curses.KEY_HOME, "\x01"):
+            cursor = 0
+        elif key in (curses.KEY_END, "\x05"):
+            cursor = len(text)
+        elif key in (curses.KEY_BACKSPACE, "\x7f", "\b"):
+            text = text[:max(cursor - 1, 0)] + text[cursor:]
+            cursor = max(cursor - 1, 0)
+        elif key == curses.KEY_DC:
+            text = text[:cursor] + text[cursor + 1:]
+        # ctrl+u, ctrl+k and ctrl+w cut like they do in a shell
+        elif key == "\x15":
+            text = text[cursor:]
+            cursor = 0
+        elif key == "\x0b":
+            text = text[:cursor]
+        elif key == "\x17":
+            keep = text[:cursor].rstrip()
+            keep = keep[:keep.rfind(" ") + 1]
+            text = keep + text[cursor:]
+            cursor = len(keep)
+        # anything else that isn't a control character is typed text
+        elif isinstance(key, str) and key >= " ":
+            text = text[:cursor] + key + text[cursor:]
+            cursor = cursor + 1
+    if text.strip() != "":
+        history.append(text)
+    return text
 
 
 # path of the sidecar that stores per-file view settings (foresight level).
@@ -204,9 +447,8 @@ def lineToTask(line):
     # the rest is the description, with the due: tag pulled out as metadata
     description = []
     for token in tokens[i:]:
-        due = re.match(r'^due:(\d{4}-\d{2}-\d{2})$', token)
-        if due:
-            t["due"] = due.group(1)
+        if token.startswith("due:") and isDate(token[4:]):
+            t["due"] = token[4:]
         else:
             description.append(token)
     t["task"] = " ".join(description)
@@ -234,7 +476,7 @@ def taskToLine(t):
 # read a todo.txt file into a list of task dicts, ids follow line order
 def readTasks(path):
     parsed = []
-    with open(path) as todofile:
+    with open(path, encoding="utf-8") as todofile:
         for line in todofile:
             line = line.rstrip("\n")
             if line.strip() == "":
@@ -247,9 +489,74 @@ def readTasks(path):
 
 # write the in-memory task list back out as todo.txt
 def writeTasks(path):
-    with open(path, "w") as todofile:
+    global stamp
+    with open(path, "w", encoding="utf-8") as todofile:
         for t in tasks:
             todofile.write(taskToLine(t) + "\n")
+    # remember our own change so it isn't mistaken for somebody else's
+    stamp = fileStamp(path)
+
+
+# state of a file on disk, a different stamp means the file was changed
+def fileStamp(path):
+    try:
+        info = os.stat(path)
+        return (info.st_mtime_ns, info.st_size)
+    except OSError:
+        return None
+
+
+# sanity check for a file we're about to treat as todo.txt. the format forgives
+# almost anything, so this is mostly about not opening (and then rewriting)
+# files that clearly are something else. returns what's wrong with the file or
+# an empty string if it looks fine
+def fileSanity(path):
+    if not isfile(path):
+        return "Not a regular file"
+    if not os.access(path, os.R_OK | os.W_OK):
+        return "No permission to read and write"
+    try:
+        with open(path, encoding="utf-8") as todofile:
+            lines = todofile.read().split("\n")
+    except (OSError, ValueError):
+        return "Not a text file"
+    for number, line in enumerate(lines, 1):
+        # tabs count as well, todo.txt has no use for them
+        if re.search(r'[\x00-\x1f\x7f]', line):
+            return "Line " + str(number) + " has control characters"
+        # a task starts at the very beginning of its line
+        if line.startswith(" ") and line.strip() != "":
+            return "Line " + str(number) + " is indented"
+    return ""
+
+
+# read a todo.txt file into memory if it passes the sanity check. if it doesn't
+# we keep what we have and remember the fault, so nothing gets written to it
+def loadTasks(path):
+    global tasks
+    global stamp
+    global fault
+    stamp = fileStamp(path)
+    # a file that's gone is just a very thorough way of emptying it
+    if stamp is None:
+        tasks = []
+        fault = ""
+        return
+    fault = fileSanity(path)
+    if fault == "":
+        try:
+            tasks = readTasks(path)
+        except (OSError, ValueError):
+            # changed again while we were reading, the next check sorts it out
+            fault = "Unable to read file"
+
+
+# task ids are only reliable as long as the file is still what's on screen
+def inSync():
+    if fault == "" and fileStamp(targetFile) == stamp:
+        return True
+    updateMsg("File changed on disk, try again", 0)
+    return False
 
 
 # one-shot migration of a legacy json file into todo.txt format
@@ -283,32 +590,34 @@ def jsonMigrate(jsonPath, txtPath):
 def fileCheck(path):
     if isfile(path):
         updateMsg("File loaded", 4)
-        taskList(path)
     else:
         # if no todo.txt exists yet but a legacy json file does, migrate it once.
-        # the original json is left in place untouched as a backup.
+        # the original json is left in place untouched as a backup. legacy files
+        # only ever lived in our own directory, so we don't look anywhere else
         legacy = path[:-4] + ".json" if path.endswith(".txt") else path + ".json"
-        if isfile(legacy):
+        if dirname(path) == targetDir and isfile(legacy):
             jsonMigrate(legacy, path)
             updateMsg("Migrated tasks from json", 4)
-            taskList(path)
         else:
             fileCreate(path)
 
 
 # create an empty todo.txt file and directory
 def fileCreate(path):
-    if not os.path.exists(targetDir):
-        os.mkdir(targetDir, 0o755)
+    if not os.path.exists(dirname(path)):
+        os.mkdir(dirname(path), 0o755)
     open(path, "w").close()
-    saveLvl(4)
     updateMsg("New file storage created", 4)
-    taskList(path)
 
 
 # add a new task to the todo.txt file
 def addTask(n):
     global tasks
+    # read the file once more so that whatever others added in the meantime
+    # isn't lost, a faulty file is left alone and reported by the next render
+    loadTasks(targetFile)
+    if fault:
+        return
     t = {"done": False, "completed": None, "priority": None,
          "created": today(), "due": None, "task": n}
     # if a natural 'in X days' suffix is present, convert it to a due: tag
@@ -321,12 +630,13 @@ def addTask(n):
     tasks.append(t)
     updateMsg("New task added", 3)
     writeTasks(targetFile)
-    taskList(targetFile)
 
 
 # remove items from the todo.txt file
 def removeTask(n):
     global tasks
+    if not inSync():
+        return
     # if removeTask was called without any parameters, purge all done tasks
     if len(n.split()) == 0:
         targets = [t["id"] for t in tasks if t["done"]]
@@ -348,13 +658,14 @@ def removeTask(n):
             tasks.remove(match)
     writeTasks(targetFile)
     updateMsg("Removed task", 2)
-    taskList(targetFile)
 
 
 # toggle item's done state instead of directly removing it
 def doneToggle(n):
     global tasks
     global openTasks
+    if not inSync():
+        return
     for token in n.split():
         try:
             check = int(token)
@@ -376,21 +687,25 @@ def doneToggle(n):
             openTasks = openTasks + 1
             updateMsg("Marked task as not done", 4)
     writeTasks(targetFile)
-    taskList(targetFile)
 
 
-# read todo.txt file into memory and print to stdout as sorted groups
+# read todo.txt file into memory and lay it out as sorted groups
 def renderTasks(content):
-    global tasks
     global lvl
     global openTasks
     group = {}
     gkey = ""
     gval = ""
+    gattr = 0
     glvl = 0
     task = 0
-    tasks = readTasks(content)
+    loadTasks(content)
     lvl = loadLvl()
+    # no point in showing a list we can't trust, say what's wrong instead
+    if fault:
+        updateMsg(fault, 0)
+        moji("broken")
+        return
     # let's get things sorted
     for o in tasks:
         # if a due date exists, assign o to a group based on how far away it is
@@ -398,49 +713,49 @@ def renderTasks(content):
             days = (date.fromisoformat(o["due"]) - date.today()).days
             if days < 0:
                 gkey = 2
-                gval = style.bold + color.red + "Overdue"
+                gval = "Overdue"
+                gattr = style.bold | color.red
                 glvl = 3
             elif days == 0:
                 gkey = 3
-                gval = color.red + "Today"
+                gval = "Today"
+                gattr = color.red
                 glvl = 1
             elif days == 1:
                 gkey = 4
-                gval = color.yellow + "Tomorrow"
+                gval = "Tomorrow"
+                gattr = color.yellow
                 glvl = 1
             else:
                 gkey = int(days + 4)
                 gval = "In " + str(int(days)) + " days"
+                gattr = 0
                 glvl = 4
         # if there's no due date, put o into the "whenever" group
         else:
             gkey = 1
-            gval = color.white + "Unscheduled"
+            gval = "Unscheduled"
+            gattr = color.white
             glvl = 2
         # create groups dynamically based on the existence of keys
         if gkey not in group:
             group[gkey] = [{
                 "due": gval,
+                "attr": gattr,
                 "lvl": glvl,
                 "item": []
                 }]
         # add tasks to their group keys
         if not o["done"]:
-            taskDescription = str(o["task"])
-            doneState = '   '
             task = task + 1
-        else:
-            taskDescription = strike(str(o["task"]))
-            doneState = color.green + ' ✓ ' + color.reset
-        openTasks = task
-        idSpacing = (5 - len(str(o["id"]))) * " "
-        group[gkey][0]["item"].append(doneState + str(o["id"]) + idSpacing + taskDescription)
+        group[gkey][0]["item"].append(o)
+    openTasks = task
     #print something cute if no tasks exist
     if not group:
         moji("empty")
     else:
         printCounter = 0
-        # and finally print everything to the terminal
+        # and finally put everything on the screen
         # since the sortKey is useless to us, we're only interested in the dueGroups
         # for the output, we still need to query sortKey to get proper sorting
         for (sortKey, dueGroups) in sorted(group.items()):
@@ -448,33 +763,31 @@ def renderTasks(content):
                 # print only the dueGroup that matches current view level settings
                 if dueGroup["lvl"] <= lvl:
                     printCounter = printCounter + 1
-                    print("   " + dueGroup["due"] + color.reset + "\n")
-                    for task in dueGroup["item"]:
-                        print(task)
-                    print("")
+                    out(dueGroup["due"], attr=dueGroup["attr"])
+                    out()
+                    for o in dueGroup["item"]:
+                        idSpacing = (5 - len(str(o["id"]))) * " "
+                        out(str(o["task"]), str(o["id"]) + idSpacing,
+                            done=o["done"])
+                    out()
         # remind user if hidden tasks
         if printCounter == 0:
             moji("hidden")
 
 
 # display todo.txt content as task list
-def taskList(tasks):
+def taskList(path):
     clearScreen()
-    fileline()
-    renderTasks(tasks)
-    stdout.write("\x1b]2;" + appName + "\x07")
-    modeline(0)
-    userInput()
+    renderTasks(path)
 
 
 # await user input and add or remove tasks
 def userInput():
-    # print("Type ':help' or ':?' for more info")
-    choice = input(" > ").strip()
+    choice = ask(0).strip()
     if choice in (":help", ":?", ":h"):
         userHelp()
     elif choice in (":exit", ":quit", ":q", ":e"):
-        byebye
+        byebye()
     elif choice.startswith(":d"):
         doneToggle(choice[2:].strip())
     elif choice.startswith(":f"):
@@ -490,10 +803,8 @@ def userInput():
     # catch user input error to prevent creation of unneccesary tasks
     elif choice.lower() in ("quit", "exit"):
         updateMsg("Did you want to quit?", 1)
-        taskList(targetFile)
     elif choice == "":
         updateMsg("Not sure what to do", 1)
-        taskList(targetFile)
     else:
         addTask(choice)
 
@@ -509,24 +820,20 @@ def foresight(n):
             updateMsg("Foresight set to " + str(value), 4)
         else:
             raise ValueError
-    except BaseException:
+    except ValueError:
         clearScreen()
-        fileline()
-        print("""   Change amount of tasks to display
-
-   1    tasks due today and tomorrow
-   2    same as 1 plus unscheduled
-   3    same as 2 plus overdue
-   4    same as 3 plus tasks due days after
-""")
-        modeline(3)
-        foresightSelect = input(" > ").strip()
+        out("Change amount of tasks to display")
+        out()
+        out("tasks due today and tomorrow", "1    ")
+        out("same as 1 plus unscheduled", "2    ")
+        out("same as 2 plus overdue", "3    ")
+        out("same as 3 plus tasks due days after", "4    ")
+        foresightSelect = ask(3).strip()
         try:
             select = int(foresightSelect)
             foresight(select)
-        except BaseException:
+        except ValueError:
             updateMsg("Please select a value between 1-4", 0)
-    taskList(targetFile)
 
 
 # switch to other files
@@ -534,74 +841,62 @@ def fileswitcher():
     global targetFile
     global fileName
     clearScreen()
-    fileline()
-    print("   Open available file\n")
+    out("Open available file")
+    out()
     i = 0
     fileList = listFiles()
     for singleFile in fileList:
         i = i + 1
         idSpacing = (5 - len(str(i))) * " "
-        print("   " + str(i) + idSpacing + singleFile)
-    print("\n")
-    modeline(4)
-    fileSelect = input(" > ").strip()
-    if fileSelect.startswith("a"):
-        taskList(targetFile)
-    elif int(fileSelect):
-        try:
-            selection = int(fileSelect) - 1
-            if selection <= len(fileList):
-                fileName = fileList[selection]
-                targetFile = targetDir + "/" + fileName
-                updateMsg("Opened file", 4)
-                taskList(targetFile)
-            else:
-                raise
-        except:
-            updateMsg("Please select a valid option", 0)
-            fileswitcher()
-    else:
+        out(singleFile, str(i) + idSpacing)
+    fileSelect = ask(4).strip()
+    if fileSelect == "" or fileSelect.startswith("a"):
+        return
+    try:
+        selection = int(fileSelect) - 1
+        if selection not in range(len(fileList)):
+            raise ValueError
+        fileName = fileList[selection]
+        targetFile = targetDir + "/" + fileName
+        updateMsg("Opened file", 4)
+    except ValueError:
         updateMsg("Please select a valid option", 0)
         fileswitcher()
 
 
 # routine to delete unused/empty files manually
 def fileRemover():
-    global fileName
-    global targetDir
     clearScreen()
-    fileline()
-    print("   Select a file for removal\n")
+    out("Select a file for removal")
+    out()
     i = 0
-    deletionList = listFiles()
-    if fileName in deletionList:
-        deletionList.remove(fileName)
+    # the file that's currently open is not up for removal
+    deletionList = [f for f in listFiles() if join(targetDir, f) != targetFile]
     for singleFile in deletionList:
         i = i + 1
         idSpacing = (5 - len(str(i))) * " "
-        print("   " + str(i) + idSpacing + singleFile)
-    print("\n")
-    modeline(2)
-    try:
-        deleteFile = input(" > ").strip().split()[0]
-        try:
-            deletionPath = targetDir + "/" + deletionList[int(deleteFile) -1]
-            try:
-                os.remove(deletionPath)
-                # clean up the per-file settings sidecar as well
-                if isfile(confPath(deletionPath)):
-                    os.remove(confPath(deletionPath))
-                updateMsg("File deleted", 2)
-                taskList(targetFile)
-            except:
-                updateMsg("Could not delete file", 0)
-                taskList(targetFile)
-        except:
-            updateMsg("Please select a valid option", 0)
-            fileRemover()
-    except:
+        out(singleFile, str(i) + idSpacing)
+    deleteFile = ask(2).strip()
+    if deleteFile == "":
         updateMsg("No file selected", 0)
-        taskList(targetFile)
+        return
+    try:
+        selection = int(deleteFile.split()[0]) - 1
+        if selection not in range(len(deletionList)):
+            raise ValueError
+    except ValueError:
+        updateMsg("Please select a valid option", 0)
+        fileRemover()
+        return
+    deletionPath = targetDir + "/" + deletionList[selection]
+    try:
+        os.remove(deletionPath)
+        # clean up the per-file settings sidecar as well
+        if isfile(confPath(deletionPath)):
+            os.remove(confPath(deletionPath))
+        updateMsg("File deleted", 2)
+    except OSError:
+        updateMsg("Could not delete file", 0)
 
 
 # create new file
@@ -610,52 +905,48 @@ def newfile(file):
     global fileName
     global tasks
     global lvl
-    clearScreen()
-    fileline()
     if len(file) < 1:
-        print("   Please specify a new filename\n")
-        modeline(5)
-        newFile = input(" > ").strip().split()[0]
-        if len(newFile) > 0:
-            tasks = []
-            lvl = 4
-            fileName = newFile + ".txt"
-            targetFile = targetDir + "/" + fileName
-            fileCheck(targetFile)
-        else:
-            updateMsg("Please specify a filename", 0)
-            taskList(targetFile)
-    elif len(file) >= 1:
+        clearScreen()
+        out("Please specify a new filename")
+        file = ask(5).strip()
+    if len(file) >= 1:
         tasks = []
         lvl = 4
-        fileName = file.strip().split(" ")[0] + ".txt"
+        fileName = file.split(" ")[0] + ".txt"
         targetFile = targetDir + "/" + fileName
         fileCheck(targetFile)
+    else:
+        updateMsg("Please specify a filename", 0)
 
 
 # short help print
 def userHelp():
     clearScreen()
-    fileline()
-    print("""   Available commands are
-
-   :d (id ...)   Mark a task id as done, seperate multiple tasks by space
-   :p (id ...)   Permanently remove a task, seperate multiple tasks by space
-   :f (1-4)      Viewing level of tasks, type :f to see further explanation
-   :o            Open another existing file
-   :n (name)     Creates a new file or opens existing one if filename exists
-   :r            Remove a file from disk
-   :help, :?     View this screen
-   :quit, :exit  exit the application
-""")
-    modeline(1)
-    input(" > Press return to go back...")
-    taskList(targetFile)
+    out("Available commands are")
+    out()
+    out("Mark a task id as done, seperate multiple tasks by space",
+        ":d (id ...)   ")
+    out("Permanently remove a task, seperate multiple tasks by space",
+        ":p (id ...)   ")
+    out("Viewing level of tasks, type :f to see further explanation",
+        ":f (1-4)      ")
+    out("Open another existing file",
+        ":o            ")
+    out("Creates a new file or opens existing one if filename exists",
+        ":n (name)     ")
+    out("Remove a file from disk",
+        ":r            ")
+    out("View this screen",
+        ":help, :?     ")
+    out("exit the application",
+        ":quit, :exit  ")
+    out("Scroll if there's more than fits the screen",
+        "pgup, pgdn    ")
+    ask(1, " > Press return to go back...")
 
 
 # cute
 def moji(mode):
-    size = os.popen('stty size', 'r').read().split()
     kao = ""
     msg = ""
     if mode == "empty":
@@ -664,13 +955,38 @@ def moji(mode):
     elif mode == "hidden":
         kao = "(￣ω￣;) "
         msg = "I know you think you\'re done but trust me there\'s more..."
+    elif mode == "broken":
+        kao = "(⊙_⊙)? "
+        msg = "This doesn\'t look like a todo list to me, so I won\'t touch it..."
     else:
         kao = "(╥﹏╥) "
         msg = "You\'ll never get to see me..."
-    padding = int(size[1]) - len(kao) - len(msg)
-    halfpad = int(padding / 2)
-    print("\n\n\n\n" + " " * halfpad + kao + msg + " " * halfpad + "\n\n\n\n")
+    out(kao + msg, center=True)
+
+
+# bring up the screen and keep things going until the user leaves
+def main(window):
+    global screen
+    screen = window
+    colorSetup()
+    screen.timeout(pollRate)
+    stdout.write("\x1b]2;" + appName + "\x07")
+    stdout.flush()
+    fileCheck(targetFile)
+    while True:
+        taskList(targetFile)
+        userInput()
+
 
 # execute program only if not imported as module
 if __name__ == "__main__":
-    fileCheck(targetFile)
+    # a file that fails the sanity check isn't opened in the first place
+    if os.path.exists(targetFile) and fileSanity(targetFile) != "":
+        byebye(appName.lower() + ": " + fileName + " doesn't look like a "
+               + "todo.txt file (" + fileSanity(targetFile) + ")")
+    # curses needs the locale to get anything beyond ascii right
+    locale.setlocale(locale.LC_ALL, "")
+    try:
+        curses.wrapper(main)
+    except KeyboardInterrupt:
+        pass

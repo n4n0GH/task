@@ -36,6 +36,21 @@ A planner for tasks and subtasks, categories, tags, or collaborative editing. It
 - Does one thing and does it well
 - Not bloated
 
+## Usage
+Task only needs Python and the `curses` module that ships with it. An alias makes it feel at home in your terminal:
+
+```
+alias task='python3 /path/to/task.py'
+```
+
+Command | What it does
+--- | ---
+`task` | Opens your default list, stored in `~/.local/share/hello-task`
+`task -f work` | Opens (or creates) the list `work` in the same place
+`task foo.txt` | Opens `foo.txt` in the current directory, or creates it if it doesn't exist yet
+
+Files are checked before they are opened. If one doesn't look like a todo.txt file (not plain text, indented lines, tabs or other control characters), task refuses to touch it.
+
 ## What about
 ### Org-Mode?
 Org-Mode is a very versatile and complex system available for a myriad of interfaces, emacs being the most famous implementation. It's way more than what I needed so I made task.
