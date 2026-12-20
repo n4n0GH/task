@@ -33,6 +33,7 @@ A planner for tasks and subtasks, categories, tags, or collaborative editing. It
 - Handles multiple files just fine so you can seperate your task lists
 - Doesn't require you to learn weird input syntax, commands or grow additional arms to get your shit done
 - Doesn't slow you down when writing new tasks
+- Tells you when somebody (or something) else added or finished tasks
 - Does one thing and does it well
 - Not bloated
 
@@ -50,6 +51,18 @@ Command | What it does
 `task foo.txt` | Opens `foo.txt` in the current directory, or creates it if it doesn't exist yet
 
 Files are checked before they are opened. If one doesn't look like a todo.txt file (not plain text, indented lines, tabs or other control characters), task refuses to touch it.
+
+### Notifications
+While a list is open, task sends a desktop notification whenever another program changes the file, so you know what your sync tool or coding agent is up to without looking at the terminal:
+
+Sign | Meaning
+--- | ---
+`+` | Task was added
+`✓` | Task was finished
+`↺` | Task was reopened
+`×` | Task was removed
+
+Changes you make in that window yourself don't notify you. This needs a Linux desktop with `busctl`, which ships with systemd. Without it everything else works as usual.
 
 ## What about
 ### Org-Mode?

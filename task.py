@@ -3,12 +3,15 @@
 # import modules
 import os
 import re
+import html
 import json
 import time
 import curses
 import locale
 import argparse
+import subprocess
 import unicodedata
+from collections import Counter
 from os import listdir
 from os.path import isfile, join, dirname, basename
 from datetime import date, timedelta
@@ -70,8 +73,10 @@ scroll = 0                                          # First visible line of page
 margin = 3                                          # Empty columns on the left
 history = []                                        # Earlier input, for recall
 stamp = None                                        # File state when last read
+loaded = ""                                         # Path of file last read
 fault = ""                                          # Why a file can't be used
 pollRate = 1000                                     # Check file every (ms)
+noteSize = 6                                        # Tasks per notification
 
 # set up classes for easier color coding. curses only hands out colors once the
 # screen is up, so the actual values are filled in by colorSetup()
@@ -347,10 +352,14 @@ def ask(v, label=" > "):
             key = screen.get_wch()
         except curses.error:
             # nobody typed anything for a while, time to check on the file
-            if v == 0 and fileStamp(targetFile) != stamp:
-                updateMsg("File changed on disk", 0)
-                taskList(targetFile)
-                render(v)
+            if fileStamp(targetFile) != stamp:
+                if v == 0:
+                    updateMsg("File changed on disk", 0)
+                    taskList(targetFile)
+                    render(v)
+                # other views stay as they are, but the news still gets out
+                else:
+                    loadTasks(targetFile)
             continue
         if key in ("\n", "\r", curses.KEY_ENTER):
             break
@@ -530,25 +539,88 @@ def fileSanity(path):
     return ""
 
 
+# work out what happened between two versions of a task list, one line for each
+# task. ids shift around when lines are removed, so tasks are told apart by their
+# description
+def taskChanges(before, after):
+    def count(source, done):
+        return Counter(t["task"] for t in source if t["done"] == done)
+    opened = count(after, False) - count(before, False)
+    finished = count(after, True) - count(before, True)
+    reopened = opened & (count(before, True) - count(after, True))
+    removed = Counter(t["task"] for t in before)
+    removed = removed - Counter(t["task"] for t in after)
+    changes = [("+ ", opened - reopened),
+               ("✓ ", finished),
+               ("↺ ", reopened),
+               ("× ", removed)]
+    return [sign + text for sign, group in changes for text in group.elements()]
+
+
+# show a native desktop notification. this talks to the notification service of
+# the desktop via busctl, which is part of systemd. without it (or a desktop)
+# nothing happens, the modeline has the news either way
+def notify(title, text):
+    try:
+        subprocess.Popen(["busctl", "--user", "--", "call",
+                          "org.freedesktop.Notifications",
+                          "/org/freedesktop/Notifications",
+                          "org.freedesktop.Notifications",
+                          "Notify", "susssasa{sv}i",
+                          appName, "0", "view-task", title,
+                          # desktops read the text as markup, the title is plain
+                          html.escape(text, quote=False),
+                          "0", "0", "-1"],
+                         stdin=subprocess.DEVNULL,
+                         stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL)
+    except OSError:
+        pass
+
+
+# tell the desktop what somebody else did to the file we have open
+def notifyChange(path, before):
+    if stamp is None:
+        lines = ["File is gone"]
+    elif fault:
+        lines = [fault]
+    else:
+        lines = taskChanges(before, tasks) or ["No tasks added or finished"]
+    if len(lines) > noteSize:
+        hidden = len(lines) - noteSize
+        lines = lines[:noteSize] + ["... and " + str(hidden) + " more"]
+    notify(basename(path) + " changed on disk", "\n".join(lines))
+
+
 # read a todo.txt file into memory if it passes the sanity check. if it doesn't
 # we keep what we have and remember the fault, so nothing gets written to it
 def loadTasks(path):
     global tasks
     global stamp
     global fault
+    global loaded
+    before = tasks
+    known = stamp
     stamp = fileStamp(path)
+    # our own changes update the stamp and opening another file isn't news, so
+    # what's left is somebody else working on the file
+    changed = path == loaded and stamp != known
+    loaded = path
     # a file that's gone is just a very thorough way of emptying it
     if stamp is None:
         tasks = []
         fault = ""
-        return
-    fault = fileSanity(path)
-    if fault == "":
-        try:
-            tasks = readTasks(path)
-        except (OSError, ValueError):
-            # changed again while we were reading, the next check sorts it out
-            fault = "Unable to read file"
+    else:
+        fault = fileSanity(path)
+        if fault == "":
+            try:
+                tasks = readTasks(path)
+            except (OSError, ValueError):
+                # changed again while we were reading, the next check sorts it
+                # out
+                fault = "Unable to read file"
+    if changed:
+        notifyChange(path, before)
 
 
 # task ids are only reliable as long as the file is still what's on screen
