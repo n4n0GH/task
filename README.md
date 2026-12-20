@@ -64,6 +64,12 @@ Sign | Meaning
 
 Changes you make in that window yourself don't notify you. This needs a Linux desktop with `busctl`, which ships with systemd. Without it everything else works as usual.
 
+KDE only keeps notifications in its history if it knows the application they come from. To have them show up there, install the included desktop entry once (it doesn't add anything to your application menu):
+
+```
+install -Dm644 -t ~/.local/share/applications hello-task.desktop
+```
+
 ## What about
 ### Org-Mode?
 Org-Mode is a very versatile and complex system available for a myriad of interfaces, emacs being the most famous implementation. It's way more than what I needed so I made task.

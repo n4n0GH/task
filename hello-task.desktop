@@ -1,0 +1,10 @@
+# only here so that desktops know who our notifications come from. KDE for
+# example doesn't keep notifications of unknown applications in its history
+[Desktop Entry]
+Type=Application
+Name=Task
+Comment=A simple todo.txt list for your terminal
+Exec=task
+Icon=view-task
+Terminal=true
+NoDisplay=true

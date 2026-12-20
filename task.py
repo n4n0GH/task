@@ -77,6 +77,7 @@ loaded = ""                                         # Path of file last read
 fault = ""                                          # Why a file can't be used
 pollRate = 1000                                     # Check file every (ms)
 noteSize = 6                                        # Tasks per notification
+entryName = "hello-task"                            # Name of our .desktop file
 
 # set up classes for easier color coding. curses only hands out colors once the
 # screen is up, so the actual values are filled in by colorSetup()
@@ -559,7 +560,8 @@ def taskChanges(before, after):
 
 # show a native desktop notification. this talks to the notification service of
 # the desktop via busctl, which is part of systemd. without it (or a desktop)
-# nothing happens, the modeline has the news either way
+# nothing happens, the modeline has the news either way. KDE only keeps it in the
+# notification history if our .desktop file is installed, see the README
 def notify(title, text):
     try:
         subprocess.Popen(["busctl", "--user", "--", "call",
@@ -570,7 +572,8 @@ def notify(title, text):
                           appName, "0", "view-task", title,
                           # desktops read the text as markup, the title is plain
                           html.escape(text, quote=False),
-                          "0", "0", "-1"],
+                          # no actions, one hint: whose notification this is
+                          "0", "1", "desktop-entry", "s", entryName, "-1"],
                          stdin=subprocess.DEVNULL,
                          stdout=subprocess.DEVNULL,
                          stderr=subprocess.DEVNULL)
