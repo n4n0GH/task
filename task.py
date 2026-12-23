@@ -230,7 +230,8 @@ def mode(m):
              (color.red, " DELETION "),
              (color.yellow, " FORESIGHT "),
              (color.yellow, " OPEN FILE "),
-             (color.yellow, " NEW FILE ")]
+             (color.yellow, " NEW FILE "),
+             (color.yellow, " EDIT ")]
     return modes[m]
 
 
@@ -242,7 +243,8 @@ def modeline(v):
                "enter Go Back | id Remove File",
                "enter Go Back | value Set Foresight",
                "enter Go Back | id Open File",
-               "enter Go Back | name Create New File"]
+               "enter Go Back | name Create New File",
+               "enter Save | empty Go Back"]
     modeColor, label = mode(v)
     left = " " + actions[v] + " "
     right = " #" + str(openTasks) + " ~" + str(lvl) + " "
@@ -338,13 +340,16 @@ def inputline(label, text, cursor):
 
 # await a line of user input at the bottom of the screen. while waiting the view
 # is kept fresh, it follows terminal resizes and the task list picks up changes
-# other programs made to the file
-def ask(v, label=" > "):
+# other programs made to the file. preset is text that's already in the input
+def ask(v, label=" > ", preset=""):
     global scroll
-    text = ""
-    cursor = 0
+    text = preset
+    cursor = len(text)
     recall = len(history)
-    if v != 0:
+    # editing happens right below the task list, all other modes bring their own
+    # view
+    listed = v in (0, 6)
+    if not listed:
         scroll = 0
     render(v)
     while True:
@@ -354,7 +359,7 @@ def ask(v, label=" > "):
         except curses.error:
             # nobody typed anything for a while, time to check on the file
             if fileStamp(targetFile) != stamp:
-                if v == 0:
+                if listed:
                     updateMsg("File changed on disk", 0)
                     taskList(targetFile)
                     render(v)
@@ -376,7 +381,7 @@ def ask(v, label=" > "):
         elif key in (curses.KEY_UP, curses.KEY_DOWN):
             recall = recall + 1 if key == curses.KEY_DOWN else recall - 1
             recall = max(min(recall, len(history)), 0)
-            text = history[recall] if recall < len(history) else ""
+            text = history[recall] if recall < len(history) else preset
             cursor = len(text)
         elif key == curses.KEY_LEFT:
             cursor = max(cursor - 1, 0)
@@ -685,6 +690,26 @@ def fileCreate(path):
     updateMsg("New file storage created", 4)
 
 
+# split typed text into the description of a task and its due date
+def splitDue(n):
+    due = None
+    # if a natural 'in X days' suffix is present, convert it to a due date and
+    # strip it from the description
+    dueTime = re.search(r'(in\s+(\d+?)\s+day(s\b|\b))$', n, re.M | re.I)
+    if dueTime:
+        dueDays = int(re.search(r'(\d+)', dueTime.group(), re.M | re.I).group())
+        n = n[:-(len(dueTime.group()) + 1)]
+        due = (date.today() + timedelta(days=dueDays)).isoformat()
+    # due: tags work as well, but the suffix wins if there's both
+    description = []
+    for token in n.split(" "):
+        if token.startswith("due:") and isDate(token[4:]):
+            due = due or token[4:]
+        else:
+            description.append(token)
+    return " ".join(description).strip(), due
+
+
 # add a new task to the todo.txt file
 def addTask(n):
     global tasks
@@ -693,18 +718,52 @@ def addTask(n):
     loadTasks(targetFile)
     if fault:
         return
+    description, due = splitDue(n)
     t = {"done": False, "completed": None, "priority": None,
-         "created": today(), "due": None, "task": n}
-    # if a natural 'in X days' suffix is present, convert it to a due: tag
-    # and strip it from the description
-    dueTime = re.search(r'(in\s+(\d+?)\s+day(s\b|\b))$', n, re.M | re.I)
-    if dueTime:
-        dueDays = int(re.search(r'(\d+)', dueTime.group(), re.M | re.I).group())
-        t["task"] = n[:-(len(dueTime.group()) + 1)]
-        t["due"] = (date.today() + timedelta(days=dueDays)).isoformat()
+         "created": today(), "due": due, "task": description}
     tasks.append(t)
     updateMsg("New task added", 3)
     writeTasks(targetFile)
+
+
+# put a task into the input and replace it with whatever comes back. it stays on
+# its line in the file, which is what keeps the id the same
+def editTask(n):
+    if not inSync():
+        return
+    try:
+        check = int(n)
+    except ValueError:
+        updateMsg("Please use the id of the task", 0)
+        return
+    match = next((t for t in tasks if t["id"] == check), None)
+    if match is None:
+        updateMsg("Unable to find task id " + str(check), 0)
+        return
+    # the due date is part of the text so it can be changed or removed as well
+    preset = match["task"]
+    if match["due"]:
+        preset = (preset + " due:" + match["due"]).strip()
+    before = taskToLine(match)
+    text = ask(6, " " + str(check) + " > ", preset).strip()
+    description, due = splitDue(text)
+    if text == preset.strip() or description == "":
+        updateMsg("Task not changed", 0)
+        return
+    # others might have worked on the file while we were typing. the task could
+    # have moved to a different line since, so look for the one we started with
+    loadTasks(targetFile)
+    if fault:
+        return
+    match = min((t for t in tasks if taskToLine(t) == before),
+                key=lambda t: abs(t["id"] - check), default=None)
+    if match is None:
+        updateMsg("Task changed on disk, edit not saved", 0)
+        return
+    match["task"] = description
+    match["due"] = due
+    writeTasks(targetFile)
+    updateMsg("Task updated", 4)
 
 
 # remove items from the todo.txt file
@@ -861,8 +920,10 @@ def userInput():
     choice = ask(0).strip()
     if choice in (":help", ":?", ":h"):
         userHelp()
-    elif choice in (":exit", ":quit", ":q", ":e"):
+    elif choice in (":exit", ":quit", ":q"):
         byebye()
+    elif choice.startswith(":e"):
+        editTask(choice[2:].strip())
     elif choice.startswith(":d"):
         doneToggle(choice[2:].strip())
     elif choice.startswith(":f"):
@@ -1001,6 +1062,8 @@ def userHelp():
     out()
     out("Mark a task id as done, seperate multiple tasks by space",
         ":d (id ...)   ")
+    out("Edit a task, it keeps its id",
+        ":e (id)       ")
     out("Permanently remove a task, seperate multiple tasks by space",
         ":p (id ...)   ")
     out("Viewing level of tasks, type :f to see further explanation",
