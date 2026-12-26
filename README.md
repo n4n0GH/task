@@ -25,7 +25,7 @@ Requires a pen or pencil to use | No | Yes
 Can create dynamic groups of items according to due date without running out of paper | Yes | No
 
 ### isn't
-A planner for tasks and subtasks, categories, tags, or collaborative editing. It's not meant to replace more complex tools, but if you're looking for something that's a little prettier than simple text files, this is for you.
+A planner for categories, tags, or collaborative editing. It's not meant to replace more complex tools, but if you're looking for something that's a little prettier than simple text files, this is for you.
 
 ## Features
 - Any input is regarded as a new task unless it's a specific command
@@ -51,6 +51,16 @@ Command | What it does
 `task foo.txt` | Opens `foo.txt` in the current directory, or creates it if it doesn't exist yet
 
 Files are checked before they are opened. If one doesn't look like a todo.txt file (not plain text, indented lines, tabs or other control characters), task refuses to touch it.
+
+### Subtasks
+`:s 3 Book a hotel in 2 days` adds a subtask to the task with the id 3. Subtasks are listed right below the task they belong to.
+
+- Finishing a task finishes all of its subtasks, and removing it removes them as well
+- Reopening a subtask, or adding one to a finished task, reopens the task it belongs to
+- A subtask can't be due later than its task. If it is, its due date is moved to the one of the task
+- A task and its subtasks are listed under whichever of their due dates comes first, and that's also the one foresight (`:f`) looks at
+
+In the file a task with subtasks is tagged with `id:1` and its subtasks with `p:1`, which is what [topydo](https://github.com/topydo/topydo) does as well.
 
 ### Notifications
 While a list is open, task sends a desktop notification whenever another program changes the file, so you know what your sync tool or coding agent is up to without looking at the terminal:

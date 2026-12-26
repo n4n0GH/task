@@ -441,7 +441,7 @@ def saveLvl(value):
 # parse a single todo.txt line into a task dict
 def lineToTask(line):
     t = {"done": False, "completed": None, "priority": None,
-         "created": None, "due": None, "task": ""}
+         "created": None, "due": None, "ref": None, "parent": None, "task": ""}
     tokens = line.split(" ")
     i = 0
     # completion marker and optional completion date
@@ -483,9 +483,85 @@ def taskToLine(t):
         parts.append(t["created"])
     if t["task"]:
         parts.append(t["task"])
+    if t["ref"]:
+        parts.append("id:" + t["ref"])
+    if t["parent"]:
+        parts.append("p:" + t["parent"])
     if t["due"]:
         parts.append("due:" + t["due"])
     return " ".join(parts)
+
+
+# connect subtasks to their parents. todo.txt has no subtasks of its own, so we
+# use the same tags as topydo: a parent has id:1 and all of its subtasks have p:1.
+# a tag without a counterpart is just something the user wrote, it stays in the
+# description
+def linkTasks(parsed):
+    def drop(t, word):
+        words = t["task"].split(" ")
+        words.remove(word)
+        t["task"] = " ".join(words)
+    owner = {}
+    for t in parsed:
+        for word in t["task"].split(" "):
+            if word.startswith("id:") and len(word) > 3:
+                owner.setdefault(word[3:], t)
+    for t in parsed:
+        for word in t["task"].split(" "):
+            ref = word[2:] if word.startswith("p:") else None
+            parent = owner.get(ref)
+            if parent is None or parent["ref"] not in (None, ref):
+                continue
+            # tasks can't be their own parent, not even with others in between
+            above = parent
+            while above is not None and above is not t:
+                above = owner.get(above["parent"])
+            if above is t:
+                continue
+            parent["ref"] = ref
+            t["parent"] = ref
+            drop(t, word)
+            break
+    for t in parsed:
+        if t["ref"]:
+            drop(t, "id:" + t["ref"])
+
+
+# all tasks above a subtask, starting with its parent
+def ancestors(t):
+    above = []
+    while t["parent"]:
+        t = next(o for o in tasks if o["ref"] == t["parent"])
+        above.append(t)
+    return above
+
+
+# a task followed by all of its subtasks
+def family(t):
+    members = [t]
+    if t["ref"]:
+        for o in tasks:
+            if o["parent"] == t["ref"]:
+                members.extend(family(o))
+    return members
+
+
+# subtasks can't be due later than the task they belong to. pulls in the due dates
+# of a task and its subtasks where necessary, returns true if there were any
+def capDue(t):
+    capped = False
+    for member in family(t):
+        limit = next((o["due"] for o in ancestors(member) if o["due"]), None)
+        if limit and member["due"] and member["due"] > limit:
+            member["due"] = limit
+            capped = True
+    return capped
+
+
+# mark a single task as done or not done
+def setDone(t, done):
+    t["done"] = done
+    t["completed"] = today() if done else None
 
 
 # read a todo.txt file into a list of task dicts, ids follow line order
@@ -499,6 +575,7 @@ def readTasks(path):
             parsed.append(lineToTask(line))
     for index, t in enumerate(parsed):
         t["id"] = index + 1
+    linkTasks(parsed)
     return parsed
 
 
@@ -648,7 +725,7 @@ def jsonMigrate(jsonPath, txtPath):
     for o in old.get("tasks", []):
         t = {"done": str(o.get("done")) == "true", "completed": None,
              "priority": None, "created": None, "due": None,
-             "task": str(o.get("task", ""))}
+             "ref": None, "parent": None, "task": str(o.get("task", ""))}
         # the old format stored the due date as a unix timestamp
         if "due" in o:
             try:
@@ -720,9 +797,69 @@ def addTask(n):
         return
     description, due = splitDue(n)
     t = {"done": False, "completed": None, "priority": None,
-         "created": today(), "due": due, "task": description}
+         "created": today(), "due": due, "ref": None, "parent": None,
+         "task": description}
     tasks.append(t)
     updateMsg("New task added", 3)
+    writeTasks(targetFile)
+
+
+# look up tasks by their ids. returns the ones that exist and whether that's all
+# of them, the user is told if it isn't
+def findTasks(tokens):
+    found = []
+    complete = True
+    for token in tokens:
+        try:
+            check = int(token)
+        except ValueError:
+            updateMsg("Please use the id of the task", 0)
+            complete = False
+            continue
+        match = next((t for t in tasks if t["id"] == check), None)
+        if match is None:
+            updateMsg("Unable to find task id " + str(check), 0)
+            complete = False
+        elif match not in found:
+            found.append(match)
+    return found, complete
+
+
+# add a subtask to an existing task. it goes to the end of the file like any other
+# task, so the ids of everything else stay the same
+def addSubtask(n):
+    if not inSync():
+        return
+    number, _, text = n.partition(" ")
+    found, complete = findTasks([number])
+    if not complete:
+        return
+    parent = found[0]
+    description, due = splitDue(text.strip())
+    if description == "":
+        updateMsg("Please describe the subtask", 0)
+        return
+    if parent["parent"]:
+        updateMsg("Subtasks can't have subtasks", 0)
+        return
+    if not parent["ref"]:
+        # any number will do as long as no other tag uses it already
+        used = {word for t in tasks for word in taskToLine(t).split(" ")}
+        ref = 1
+        while "id:" + str(ref) in used or "p:" + str(ref) in used:
+            ref = ref + 1
+        parent["ref"] = str(ref)
+    t = {"done": False, "completed": None, "priority": None,
+         "created": today(), "due": due, "ref": None, "parent": parent["ref"],
+         "task": description}
+    tasks.append(t)
+    # there's something left to do now, so the parent can't be done
+    if parent["done"]:
+        setDone(parent, False)
+    if capDue(t):
+        updateMsg("Subtask added, due date capped", 3)
+    else:
+        updateMsg("Subtask added", 3)
     writeTasks(targetFile)
 
 
@@ -762,65 +899,102 @@ def editTask(n):
         return
     match["task"] = description
     match["due"] = due
+    if capDue(match):
+        updateMsg("Task updated, subtask due date capped", 4)
+    else:
+        updateMsg("Task updated", 4)
     writeTasks(targetFile)
-    updateMsg("Task updated", 4)
 
 
-# remove items from the todo.txt file
+# remove items from the todo.txt file, subtasks go together with their parent
 def removeTask(n):
     global tasks
     if not inSync():
         return
     # if removeTask was called without any parameters, purge all done tasks
     if len(n.split()) == 0:
-        targets = [t["id"] for t in tasks if t["done"]]
+        targets = [t for t in tasks if t["done"]]
+        complete = True
+        if not targets:
+            updateMsg("No finished tasks to remove", 0)
     # otherwise move through the passed parameters
     else:
-        targets = n.split()
-    for token in targets:
-        try:
-            check = int(token)
-        except ValueError:
-            updateMsg("Please use the id of the task", 0)
-            continue
-        match = next((t for t in tasks if t["id"] == check), None)
-        if match is None:
-            updateMsg("Unable to find task id " + str(check), 0)
-        elif not match["done"]:
+        targets, complete = findTasks(n.split())
+    gone = set()
+    for t in targets:
+        if not t["done"]:
             updateMsg("Unable to remove unfinished tasks", 0)
+            complete = False
+        # we don't let this happen, but other programs might
+        elif not all(member["done"] for member in family(t)):
+            updateMsg("Unable to remove, has unfinished subtasks", 0)
+            complete = False
         else:
-            tasks.remove(match)
+            gone.update(member["id"] for member in family(t))
+    if not gone:
+        return
+    tasks = [t for t in tasks if t["id"] not in gone]
+    # without any subtasks left there's no need for the tag they refer to
+    for t in tasks:
+        if len(family(t)) == 1:
+            t["ref"] = None
     writeTasks(targetFile)
-    updateMsg("Removed task", 2)
+    if complete:
+        updateMsg("Removed task", 2)
 
 
 # toggle item's done state instead of directly removing it
 def doneToggle(n):
-    global tasks
-    global openTasks
     if not inSync():
         return
-    for token in n.split():
-        try:
-            check = int(token)
-        except ValueError:
-            updateMsg("Please use the id of the task", 0)
-            continue
-        match = next((t for t in tasks if t["id"] == check), None)
-        if match is None:
-            updateMsg("Unable to find task id " + str(check), 0)
-        elif not match["done"]:
-            match["done"] = True
-            match["completed"] = today()
-            if openTasks > 0:
-                openTasks = openTasks - 1
+    targets, complete = findTasks(n.split())
+    if not targets:
+        return
+    # sort out what happens to which task before changing any of them, otherwise
+    # a subtask that is done because of its parent would be toggled right back
+    finish = [t for t in targets if not t["done"]]
+    covered = [member["id"] for t in finish for member in family(t)]
+    reopen = [t for t in targets if t["done"] and t["id"] not in covered]
+    # finishing a task takes care of its subtasks as well
+    for t in finish:
+        for member in family(t):
+            if not member["done"]:
+                setDone(member, True)
+        if complete:
             updateMsg("Marked task as done", 4)
-        else:
-            match["done"] = False
-            match["completed"] = None
-            openTasks = openTasks + 1
+    # a task isn't done anymore if one of its subtasks isn't
+    for t in reopen:
+        for member in [t] + ancestors(t):
+            setDone(member, False)
+        if complete:
             updateMsg("Marked task as not done", 4)
     writeTasks(targetFile)
+
+
+# work out the group a due date belongs to: its position in the list, its title,
+# the color of the title and the foresight level it takes to see it
+def dueGroup(due):
+    # if there's no due date, it's the "whenever" group
+    if not due:
+        return 1, "Unscheduled", color.white, 2
+    days = (date.fromisoformat(due) - date.today()).days
+    if days < 0:
+        return 2, "Overdue", style.bold | color.red, 3
+    if days == 0:
+        return 3, "Today", color.red, 1
+    if days == 1:
+        return 4, "Tomorrow", color.yellow, 1
+    return days + 4, "In " + str(days) + " days", 0, 4
+
+
+# a task and its subtasks always stay together, so they share the due date that
+# comes first. dates that are hidden at the current foresight level don't count
+# if there's one that isn't, and neither do the ones of finished tasks
+def familyDue(members):
+    pending = [t for t in members if not t["done"]] or members
+    dates = sorted(t["due"] for t in pending if t["due"])
+    visible = [due for due in dates if dueGroup(due)[3] <= lvl]
+    return next(iter(visible or dates), None)
 
 
 # read todo.txt file into memory and lay it out as sorted groups
@@ -828,11 +1002,6 @@ def renderTasks(content):
     global lvl
     global openTasks
     group = {}
-    gkey = ""
-    gval = ""
-    gattr = 0
-    glvl = 0
-    task = 0
     loadTasks(content)
     lvl = loadLvl()
     # no point in showing a list we can't trust, say what's wrong instead
@@ -842,68 +1011,38 @@ def renderTasks(content):
         return
     # let's get things sorted
     for o in tasks:
-        # if a due date exists, assign o to a group based on how far away it is
-        if o["due"]:
-            days = (date.fromisoformat(o["due"]) - date.today()).days
-            if days < 0:
-                gkey = 2
-                gval = "Overdue"
-                gattr = style.bold | color.red
-                glvl = 3
-            elif days == 0:
-                gkey = 3
-                gval = "Today"
-                gattr = color.red
-                glvl = 1
-            elif days == 1:
-                gkey = 4
-                gval = "Tomorrow"
-                gattr = color.yellow
-                glvl = 1
-            else:
-                gkey = int(days + 4)
-                gval = "In " + str(int(days)) + " days"
-                gattr = 0
-                glvl = 4
-        # if there's no due date, put o into the "whenever" group
-        else:
-            gkey = 1
-            gval = "Unscheduled"
-            gattr = color.white
-            glvl = 2
+        # subtasks are taken care of by the task they belong to
+        if o["parent"]:
+            continue
+        members = family(o)
+        gkey, gval, gattr, glvl = dueGroup(familyDue(members))
         # create groups dynamically based on the existence of keys
         if gkey not in group:
-            group[gkey] = [{
-                "due": gval,
-                "attr": gattr,
-                "lvl": glvl,
-                "item": []
-                }]
+            group[gkey] = {"due": gval, "attr": gattr, "lvl": glvl, "item": []}
         # add tasks to their group keys
-        if not o["done"]:
-            task = task + 1
-        group[gkey][0]["item"].append(o)
-    openTasks = task
+        group[gkey]["item"].extend(members)
+    openTasks = len([o for o in tasks if not o["done"]])
     #print something cute if no tasks exist
     if not group:
         moji("empty")
     else:
         printCounter = 0
-        # and finally put everything on the screen
-        # since the sortKey is useless to us, we're only interested in the dueGroups
-        # for the output, we still need to query sortKey to get proper sorting
-        for (sortKey, dueGroups) in sorted(group.items()):
-            for dueGroup in dueGroups:
-                # print only the dueGroup that matches current view level settings
-                if dueGroup["lvl"] <= lvl:
-                    printCounter = printCounter + 1
-                    out(dueGroup["due"], attr=dueGroup["attr"])
-                    out()
-                    for o in dueGroup["item"]:
-                        idSpacing = (5 - len(str(o["id"]))) * " "
-                        out(str(o["task"]), str(o["id"]) + idSpacing,
-                            done=o["done"])
-                    out()
+        # and finally put everything on the screen, sorted by group key
+        for gkey, items in sorted(group.items()):
+            # print only the group that matches current view level settings
+            if items["lvl"] <= lvl:
+                printCounter = printCounter + 1
+                out(items["due"], attr=items["attr"])
+                out()
+                for o in items["item"]:
+                    idSpacing = (5 - len(str(o["id"]))) * " "
+                    indent = "  " * len(ancestors(o))
+                    text = str(o["task"])
+                    # not everybody in a family is due when the title says so
+                    if o["due"] and not o["done"] and dueGroup(o["due"])[0] != gkey:
+                        text = text + " (" + dueGroup(o["due"])[1].lower() + ")"
+                    out(text, str(o["id"]) + idSpacing + indent, done=o["done"])
+                out()
         # remind user if hidden tasks
         if printCounter == 0:
             moji("hidden")
@@ -924,6 +1063,8 @@ def userInput():
         byebye()
     elif choice.startswith(":e"):
         editTask(choice[2:].strip())
+    elif choice.startswith(":s"):
+        addSubtask(choice[2:].strip())
     elif choice.startswith(":d"):
         doneToggle(choice[2:].strip())
     elif choice.startswith(":f"):
@@ -1062,6 +1203,8 @@ def userHelp():
     out()
     out("Mark a task id as done, seperate multiple tasks by space",
         ":d (id ...)   ")
+    out("Add a subtask to a task, they are done and removed together",
+        ":s (id) text  ")
     out("Edit a task, it keeps its id",
         ":e (id)       ")
     out("Permanently remove a task, seperate multiple tasks by space",
