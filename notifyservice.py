@@ -60,16 +60,28 @@ def parseLine(line):
     return done, due, " ".join(description)
 
 
+# tags that connect subtasks to their parents, they come in pairs of id: and p:
+def linkTags(lines):
+    words = {word for line in lines for word in line.split()}
+    refs = [word[3:] for word in words if word.startswith("id:")]
+    refs = [ref for ref in refs if "p:" + ref in words]
+    return {tag + ref for ref in refs for tag in ("id:", "p:")}
+
+
 def todoRead(content):
     group = ""
     with open(content) as todofile:
-        for line in todofile:
+        lines = todofile.readlines()
+        links = linkTags(lines)
+        for line in lines:
             line = line.rstrip("\n")
             if line.strip() == "":
                 continue
             done, due, description = parseLine(line)
             if done or due is None:
                 continue
+            description = " ".join(word for word in description.split(" ")
+                                   if word not in links)
             days = (date.fromisoformat(due) - date.today()).days
             # remind about anything due today or already overdue
             if days <= 0:
